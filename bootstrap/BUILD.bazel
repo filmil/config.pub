@@ -1,6 +1,7 @@
 load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
 load("@lit2md//build:macros.bzl", "lit2md2")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = [ "//visibility:public" ])
 
@@ -22,6 +23,16 @@ sh_binary(
     srcs = [
         "stage_1.sh",
     ],
+)
+
+# Runs stage_1.sh several times against fake `sudo`, `gh` and `git`, and
+# checks that a repeated run changes nothing.
+sh_test(
+    name = "stage_1_test",
+    size = "small",
+    srcs = ["stage_1_test.sh"],
+    args = ["$(location stage_1.sh)"],
+    data = ["stage_1.sh"],
 )
 
 lit2md2(

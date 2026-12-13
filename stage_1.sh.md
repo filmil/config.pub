@@ -93,10 +93,11 @@ set -x
 ## Running it again
 
 This script can be run again at any time, for example after a failed or
-interrupted run. Every step first checks whether its result already exists,
-and skips itself if so. In particular, a second run never replaces the ssh
-key, never rewrites an existing entry in `~/.ssh/config`, and never uploads
-a second key to Github.
+interrupted run. Every one-time step first checks whether its result
+already exists, and skips itself if so. In particular, a second run never
+replaces the ssh key, never rewrites an existing entry in `~/.ssh/config`,
+and never uploads a second key to Github. Only the `apt-get` steps run each
+time; `apt-get` itself does nothing for a package that is installed.
 
 Install the minimum scriptage. We need `ssh `to generate keys, and `wget` to
 download the github cli. Github cli is used to access the configuration repo
@@ -127,56 +128,105 @@ else
 fi
 
 ```
-Generate the SSH key for this machine, but only if there is none yet. An
-existing key is never replaced: other machines and Github already trust it.
+## The ssh key and `~/.ssh/config`
+
+First, see what `~/.ssh/config` says about Github. There are three cases:
+
+* no entry for `github.com`: we add one that names our key, once.
+* an entry that names our key: an earlier run wrote it, nothing to do.
+* an entry that names another key: somebody set this machine up by hand.
+  We leave the file alone, and neither generate nor upload a key.
 
 ```sh
 KEYFILE="ed25519"
-(
-    echo "INFO: Creating ${INSTALLDIR}/.ssh"
-    mkdir -p "${INSTALLDIR}/.ssh"
-    chmod go-rwx "${INSTALLDIR}/.ssh"
-    cd "${INSTALLDIR}/.ssh"
-    if [[ "${SSH_SKIP_KEYGEN:-}" == "yes" ]]; then
-        echo "INFO: SSH_SKIP_KEYGEN is set, not generating a key"
-    elif [[ -f "${KEYFILE}" ]]; then
-        echo "INFO: ${INSTALLDIR}/.ssh/${KEYFILE} exists, keeping it"
-        if [[ ! -f "${KEYFILE}.pub" ]]; then
-            ssh-keygen -y -f "${KEYFILE}" > "${KEYFILE}.pub"
-        fi
-    else
-        ssh-keygen -t ed25519 -N "${SSH_PASSPHRASE:-}" -f "${KEYFILE}"
-    fi
-)
+SSH_DIR="${INSTALLDIR}/.ssh"
+SSH_CONFIG="${SSH_DIR}/config"
+echo "INFO: Creating ${SSH_DIR}"
+mkdir -p "${SSH_DIR}"
+chmod go-rwx "${SSH_DIR}"
 
 ```
-Tell ssh to use that key for Github. An existing `~/.ssh/config` is kept:
-we append our entry once, and only if the file has no entry for Github yet.
+Says what the ssh config holds for `github.com`: `none`, `ours` or `other`.
+Only a `Host` line that names exactly `github.com` counts, so
+`Host gist.github.com` or a comment do not. The `IdentityFile` is read
+from that entry only.
 
 ```sh
-(
-    SSH_CONFIG="${INSTALLDIR}/.ssh/config"
-    if [[ -f "${SSH_CONFIG}" ]] \
-        && grep -qiE '^[[:space:]]*Host[[:space:]].*github\.com' "${SSH_CONFIG}"; then
-        echo "INFO: ${SSH_CONFIG} has an entry for github.com, keeping it"
-    else
+github_entry() {
+    [[ -f "${SSH_CONFIG}" ]] || { echo "none"; return 0; }
+    awk -v key="~/.ssh/${KEYFILE}" '
+        {
+            line = $0; sub(/#.*/, "", line); sub(/=/, " ", line)
+            n = split(line, f, " "); kw = tolower(f[1])
+        }
+        kw == "host" || kw == "match" {
+            inside = 0
+            if (kw == "host") for (i = 2; i <= n; i++) if (f[i] == "github.com") { inside = 1; found = 1 }
+        }
+        inside && kw == "identityfile" && f[2] == key { ours = 1 }
+        END { print ours ? "ours" : (found ? "other" : "none") }
+    ' "${SSH_CONFIG}"
+}
+
+OWN_KEY="yes"
+case "$(github_entry)" in
+    ours)
+        echo "INFO: ${SSH_CONFIG} already names ~/.ssh/${KEYFILE} for github.com"
+        ;;
+    other)
+        echo "INFO: ${SSH_CONFIG} has its own entry for github.com, keeping it"
+        echo "INFO: not generating or uploading a key for this machine"
+        OWN_KEY="no"
+        ;;
+    none)
+        # An existing file may lack the newline at its end. Add it first,
+        # so that our entry does not get glued to the last line.
+        if [[ -s "${SSH_CONFIG}" && -n "$(tail -c 1 "${SSH_CONFIG}")" ]]; then
+            echo >> "${SSH_CONFIG}"
+        fi
         {
             echo "Host github.com"
             echo "    Hostname github.com"
             echo "    IdentityFile ~/.ssh/${KEYFILE}"
         } >> "${SSH_CONFIG}"
-        chmod go-rwx "${SSH_CONFIG}"
-    fi
-)
+        ;;
+esac
+```
+ssh refuses a config file that others can write.
+
+```sh
+chmod go-rwx "${SSH_CONFIG}"
 
 ```
+Generate the SSH key for this machine, but only if there is none yet. An
+existing key is never replaced: other machines and Github already trust it.
+
+```sh
+if [[ "${OWN_KEY}" != "yes" ]]; then
+    :
+elif [[ "${SSH_SKIP_KEYGEN:-}" == "yes" ]]; then
+    echo "INFO: SSH_SKIP_KEYGEN is set, not generating a key"
+elif [[ -f "${SSH_DIR}/${KEYFILE}" ]]; then
+    echo "INFO: ${SSH_DIR}/${KEYFILE} exists, keeping it"
+    # A missing or empty public key file is derived from the private key.
+    # It is written under another name first, so that a failure leaves no
+    # half-written file behind.
+    if [[ ! -s "${SSH_DIR}/${KEYFILE}.pub" ]]; then
+        ssh-keygen -y -f "${SSH_DIR}/${KEYFILE}" > "${SSH_DIR}/${KEYFILE}.pub.tmp"
+        mv "${SSH_DIR}/${KEYFILE}.pub.tmp" "${SSH_DIR}/${KEYFILE}.pub"
+    fi
+else
+    ssh-keygen -t ed25519 -N "${SSH_PASSPHRASE:-}" -f "${SSH_DIR}/${KEYFILE}"
+fi
+
+```
+## Github
+
 Log in to Github, unless we are logged in already.
 
 `BROWSER=echo` makes `gh` print the login address instead of opening a
 browser, because the machine being set up often has none. Open the printed
 address on any other device, and type in the one-time code that `gh` shows.
-
-Then upload the public key, unless Github has it already.
 
 ```sh
 if [[ "${GH_SKIP_KEY_UPLOAD:-}" != "yes" ]]; then
@@ -190,20 +240,40 @@ if [[ "${GH_SKIP_KEY_UPLOAD:-}" != "yes" ]]; then
             --skip-ssh-key \
             --scopes admin:public_key
     fi
+fi
 
-    PUBKEY="$(cut -d ' ' -f 1,2 "${INSTALLDIR}/.ssh/${KEYFILE}.pub")"
-    GH_KEYS="$(gh api user/keys --paginate --jq '.[].key')"
+```
+Then upload the public key, unless Github has it already. An older login
+may lack the permission to manage keys; in that case we ask for it once.
+
+```sh
+if [[ "${GH_SKIP_KEY_UPLOAD:-}" != "yes" && "${OWN_KEY}" == "yes" \
+      && -s "${SSH_DIR}/${KEYFILE}.pub" ]]; then
+    PUBKEY="$(cut -d ' ' -f 1,2 "${SSH_DIR}/${KEYFILE}.pub")"
+    if [[ -z "${PUBKEY}" ]]; then
+        echo "ERROR: ${SSH_DIR}/${KEYFILE}.pub is not a public key"
+        exit 1
+    fi
+    if ! GH_KEYS="$(gh api user/keys --paginate --jq '.[].key')"; then
+        BROWSER=echo gh auth refresh \
+            --hostname github.com \
+            --scopes admin:public_key
+        GH_KEYS="$(gh api user/keys --paginate --jq '.[].key')"
+    fi
     if grep -qxF "${PUBKEY}" <<< "${GH_KEYS}"; then
         echo "INFO: Github already has this machine's key"
     else
-        gh ssh-key add "${INSTALLDIR}/.ssh/${KEYFILE}.pub" \
-            --title "${MACHINE}"
+        gh ssh-key add "${SSH_DIR}/${KEYFILE}.pub" --title "${MACHINE}"
     fi
 fi
 
 ```
-Finally, install the rest of the software and stop, for now. An existing
-checkout of the configuration repo is left as it is.
+## Stage 2
+
+Finally, install the rest of the software and stop, for now. A complete
+checkout of the configuration repo is left as it is. A directory that is
+not a complete checkout, such as the rest of an interrupted clone, is
+never deleted here: we stop and say so.
 
 ```sh
 (
@@ -211,8 +281,12 @@ checkout of the configuration repo is left as it is.
     mkdir -p "${CONFIGDIR}"
     cd "${CONFIGDIR}"
     sudo apt-get --assume-yes install apt make git puppet stow cmake ssh
-    if [[ -d "filmil@gmail.com/.git" ]]; then
+    if git -C "filmil@gmail.com" rev-parse --verify HEAD >/dev/null 2>&1; then
         echo "INFO: ${CONFIGDIR}/filmil@gmail.com exists, not cloning again"
+    elif [[ -e "filmil@gmail.com" ]]; then
+        echo "ERROR: ${CONFIGDIR}/filmil@gmail.com exists, but is not a complete checkout."
+        echo "ERROR: Look at it, move it away, and run this script again."
+        exit 1
     else
         git clone git@github.com:filmil/config filmil@gmail.com
     fi

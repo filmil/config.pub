@@ -1,118 +1,226 @@
 #! /usr/bin/env bash
 # Checks that stage_1.sh can be run again without damage.
 #
-# The commands that reach outside the test (sudo, gh, git, wget) are replaced
-# by fakes that write what they were asked to do into a log. ssh-keygen is
-# the real one.
+# stage_1.sh runs with a PATH that has two directories only: fakes of the
+# commands that reach outside the test (sudo, gh, git, wget, dpkg), and links
+# to the few real tools it needs. So it can never reach the real `gh`, `git`
+# or `sudo` of the machine that runs the test. ssh-keygen is the real one.
 #
 # Usage: stage_1_test.sh <path to stage_1.sh>
 set -euo pipefail
 
 stage_1="$(realpath "${1:?usage: stage_1_test.sh <stage_1.sh>}")"
-readonly stage_1
+bash_bin="$(command -v bash)"
+readonly stage_1 bash_bin
 
 root="$(mktemp -d "${TEST_TMPDIR:-/tmp}/stage_1_test.XXXXXX")"
 readonly root
 readonly fakes="${root}/fakes"
-readonly log="${root}/calls.log"
-readonly gh_state="${root}/gh-state"
-mkdir -p "${fakes}" "${gh_state}"
+readonly tools="${root}/tools"
+readonly gh_template="${root}/gh.template"
+mkdir -p "${fakes}" "${tools}"
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
-calls() { grep -c -- "$1" "${log}" || true; }
-
-# sudo and wget only record the call. Nothing is installed.
-for tool in sudo wget; do
-  {
-    echo '#!/bin/bash'
-    echo "echo \"${tool} \$*\" >> \"${log}\""
-  } > "${fakes}/${tool}"
+for tool in awk cat chmod cp cut date dirname grep hostname mkdir mktemp mv rm ssh-keygen tail touch; do
+  ln -s "$(command -v "${tool}")" "${tools}/${tool}"
 done
 
-# git: `clone <url> <dir>` makes a directory that looks like a checkout.
-{
-  echo '#!/bin/bash'
-  echo "echo \"git \$*\" >> \"${log}\""
-  echo 'if [[ "$1" == "clone" ]]; then mkdir -p "$3/.git"; fi'
-} > "${fakes}/git"
+fail() { echo "FAIL: $*" >&2; [[ ! -f "${root}/out.log" ]] || tail -n 30 "${root}/out.log" >&2; exit 1; }
+calls() { grep -c -- "$1" "${LOG}" || true; }
 
-# gh: keeps its login and its uploaded keys in files, as Github would.
-# `FAKE_GH_LOGIN_FAILS=1` makes the login fail, as an interrupted run does.
-{
-  echo '#!/bin/bash'
-  echo "state=\"${gh_state}\""
-  echo "echo \"gh \$*\" >> \"${log}\""
-  cat <<'GH_BODY'
+# wget only records the call.
+cat > "${fakes}/wget" <<'FAKE'
+#!/bin/bash
+echo "wget $*" >> "${LOG}"
+FAKE
+
+cat > "${fakes}/dpkg" <<'FAKE'
+#!/bin/bash
+[[ "$1" == "--print-architecture" ]] && echo "testarch"
+FAKE
+
+# sudo records the call. `sudo dpkg -i gh.deb` "installs" gh.
+cat > "${fakes}/sudo" <<'FAKE'
+#!/bin/bash
+echo "sudo $*" >> "${LOG}"
+if [[ "$*" == "dpkg -i gh.deb" ]]; then
+  cp "${GH_TEMPLATE}" "$(dirname "$0")/gh"
+fi
+FAKE
+
+# git: `clone <url> <dir>` makes a complete checkout, or, with
+# FAKE_GIT_CLONE_FAILS=1, the rest of an interrupted one.
+cat > "${fakes}/git" <<'FAKE'
+#!/bin/bash
+echo "git $*" >> "${LOG}"
+case "$1" in
+  clone)
+    mkdir -p "$3/.git"
+    [[ -z "${FAKE_GIT_CLONE_FAILS:-}" ]] || exit 1
+    touch "$3/.git/complete" ;;
+  -C) [[ "$3 $4 $5" == "rev-parse --verify HEAD" && -f "$2/.git/complete" ]] ;;
+  *) echo "fake git: unexpected call: $*" >&2; exit 1 ;;
+esac
+FAKE
+
+# gh keeps its login, its permissions and the uploaded keys in files, as
+# Github would. It rejects calls that stage_1.sh must not make.
+cat > "${gh_template}" <<'FAKE'
+#!/bin/bash
+echo "gh $*" >> "${LOG}"
+state="${GH_STATE}"
+need() { [[ " $* " == *" ${want} "* ]] || { echo "fake gh: missing ${want} in: $*" >&2; exit 1; }; }
 case "$1 $2" in
   "auth status") [[ -f "${state}/logged-in" ]] ;;
   "auth login")
     [[ "${BROWSER:-}" == "echo" ]] || { echo "fake gh: BROWSER is not echo" >&2; exit 1; }
+    for want in "--hostname github.com" "--web" "--git-protocol ssh" "--skip-ssh-key" "--scopes admin:public_key"; do
+      need "$@"
+    done
     [[ -z "${FAKE_GH_LOGIN_FAILS:-}" ]] || exit 1
-    touch "${state}/logged-in" ;;
-  "api user/keys") cat "${state}/keys" 2>/dev/null || true ;;
-  "ssh-key add") cut -d ' ' -f 1,2 "$3" >> "${state}/keys" ;;
+    touch "${state}/logged-in" "${state}/key-scope" ;;
+  "auth refresh")
+    [[ "${BROWSER:-}" == "echo" ]] || { echo "fake gh: BROWSER is not echo" >&2; exit 1; }
+    want="--scopes admin:public_key"; need "$@"
+    [[ -f "${state}/logged-in" ]] || exit 1
+    touch "${state}/key-scope" ;;
+  "api user/keys")
+    want="--jq .[].key"; need "$@"
+    [[ -f "${state}/logged-in" && -f "${state}/key-scope" ]] || { echo "HTTP 404" >&2; exit 1; }
+    cat "${state}/keys" 2>/dev/null || true ;;
+  "ssh-key add")
+    want="--title test-machine"; need "$@"
+    [[ -f "${state}/logged-in" && -f "${state}/key-scope" ]] || { echo "HTTP 404" >&2; exit 1; }
+    [[ -z "${FAKE_GH_KEY_ADD_FAILS:-}" ]] || exit 1
+    # Github stores the key type and the key, without the comment.
+    read -r key_type key _ < "$3"
+    echo "${key_type} ${key}" >> "${state}/keys" ;;
   *) echo "fake gh: unexpected call: $*" >&2; exit 1 ;;
 esac
-GH_BODY
-} > "${fakes}/gh"
-chmod +x "${fakes}"/*
+FAKE
+chmod +x "${fakes}"/* "${gh_template}"
 
-export PATH="${fakes}:${PATH}"
-export INSTALLDIR="${root}/home"
+export GH_TEMPLATE="${gh_template}"
 export ENVFILE="${root}/env"
 export MACHINE="test-machine"
 touch "${ENVFILE}"
 
-run() { bash "${stage_1}" > "${root}/out.log" 2>&1; }
-
-# State of everything a second run must not change.
-snapshot() {
-  (cd "${INSTALLDIR}" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
-  cat "${gh_state}/keys"
+# Starts a scenario: a new home directory, a new Github account, and gh
+# installed unless the argument is "no-gh".
+world=0
+new_world() {
+  world=$((world + 1))
+  export INSTALLDIR="${root}/home${world}"
+  export GH_STATE="${root}/gh-state${world}"
+  export LOG="${root}/calls${world}.log"
+  mkdir -p "${INSTALLDIR}/.ssh" "${GH_STATE}"
+  : > "${LOG}"
+  rm -f "${fakes}/gh"
+  [[ "${1:-}" == "no-gh" ]] || cp "${gh_template}" "${fakes}/gh"
 }
 
-# 1. An interrupted first run: the login fails after the key was generated.
-if FAKE_GH_LOGIN_FAILS=1 run; then
-  fail "the run succeeded although the login failed"
-fi
+run() { PATH="${fakes}:${tools}" "${bash_bin}" "${stage_1}" > "${root}/out.log" 2>&1; }
+
+# Content and mode of everything a repeated run must not change.
+snapshot() {
+  (cd "${INSTALLDIR}" && find . -print0 | LC_ALL=C sort -z | xargs -0 stat -c '%n %a %F')
+  (cd "${INSTALLDIR}" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+  cat "${GH_STATE}/keys" 2>/dev/null || true
+}
+key_sum() { sha256sum < "${INSTALLDIR}/.ssh/ed25519"; }
+
+# 1. A machine without gh: an interrupted first run, where the login fails
+#    after the key was generated.
+new_world no-gh
+if FAKE_GH_LOGIN_FAILS=1 run; then fail "the run succeeded although the login failed"; fi
+[[ "$(calls '^wget .*gh_2.82.1_linux_testarch.deb')" == 1 ]] || fail "gh was not downloaded for this machine type"
+[[ "$(calls '^sudo dpkg -i gh.deb')" == 1 ]] || fail "gh was not installed"
 [[ -f "${INSTALLDIR}/.ssh/ed25519" ]] || fail "no key after the interrupted run"
-key_before="$(sha256sum < "${INSTALLDIR}/.ssh/ed25519")"
+key_before="$(key_sum)"
 
 # 2. The next run finishes the job and keeps the key.
-run || { cat "${root}/out.log"; fail "the run after the interrupted one failed"; }
-[[ "$(sha256sum < "${INSTALLDIR}/.ssh/ed25519")" == "${key_before}" ]] \
-  || fail "the ssh key was replaced"
-[[ "$(wc -l < "${gh_state}/keys")" == 1 ]] || fail "expected one uploaded key"
-[[ -d "${INSTALLDIR}/.config/filmil@gmail.com/.git" ]] || fail "stage 2 was not cloned"
+run || fail "the run after the interrupted one failed"
+[[ "$(key_sum)" == "${key_before}" ]] || fail "the ssh key was replaced"
+[[ "$(wc -l < "${GH_STATE}/keys")" == 1 ]] || fail "expected one uploaded key"
+[[ -f "${INSTALLDIR}/.config/filmil@gmail.com/.git/complete" ]] || fail "stage 2 was not cloned"
 grep -q "IdentityFile ~/.ssh/ed25519" "${INSTALLDIR}/.ssh/config" || fail "no ssh config entry"
-grep -q -- "--skip-ssh-key" "${log}" || fail "login did not skip gh's own key upload"
+[[ "$(stat -c %a "${INSTALLDIR}/.ssh/config")" == 600 ]] || fail "ssh config is not private"
 
 # 3. One more run changes nothing, and repeats no one-time step.
 before="$(snapshot)"
-run || { cat "${root}/out.log"; fail "the repeated run failed"; }
-[[ "$(snapshot)" == "${before}" ]] || fail "the repeated run changed files"
+run || fail "the repeated run failed"
+[[ "$(snapshot)" == "${before}" ]] || fail "the repeated run changed files or modes"
 [[ "$(calls '^gh auth login')" == 2 ]] || fail "login ran again (want 2 calls: one failed, one good)"
 [[ "$(calls '^gh ssh-key add')" == 1 ]] || fail "the key was uploaded again"
 [[ "$(calls '^git clone')" == 1 ]] || fail "stage 2 was cloned again"
-[[ "$(calls '^wget')" == 0 ]] || fail "gh was downloaded although it is installed"
+[[ "$(calls '^wget')" == 1 ]] || fail "gh was downloaded again"
 
-# 4. An ssh config that the user wrote is kept, and gets one entry appended.
-export INSTALLDIR="${root}/home2"
-mkdir -p "${INSTALLDIR}/.ssh"
-printf 'Host myserver\n    User me\n' > "${INSTALLDIR}/.ssh/config"
-run || { cat "${root}/out.log"; fail "the run with an existing ssh config failed"; }
-run || { cat "${root}/out.log"; fail "the second run with an existing ssh config failed"; }
-grep -q "Host myserver" "${INSTALLDIR}/.ssh/config" || fail "the user's ssh config was lost"
-[[ "$(grep -c "Host github.com" "${INSTALLDIR}/.ssh/config")" == 1 ]] \
-  || fail "want exactly one github.com entry"
+# 4. A run that stops at the key upload, then at the clone, is finished by
+#    the next one. The rest of the interrupted clone is never deleted.
+new_world
+if FAKE_GH_KEY_ADD_FAILS=1 run; then fail "the run succeeded although the upload failed"; fi
+key_before="$(key_sum)"
+if FAKE_GIT_CLONE_FAILS=1 run; then fail "the run succeeded although the clone failed"; fi
+if run; then fail "the run accepted the rest of an interrupted clone"; fi
+[[ -d "${INSTALLDIR}/.config/filmil@gmail.com/.git" ]] || fail "the interrupted clone was deleted"
+[[ "$(calls '^git clone')" == 1 ]] || fail "cloned over the interrupted clone"
+mv "${INSTALLDIR}/.config/filmil@gmail.com" "${INSTALLDIR}/.config/moved-away"
+run || fail "the run after moving the interrupted clone away failed"
+[[ "$(key_sum)" == "${key_before}" ]] || fail "the ssh key was replaced after a failed upload"
+[[ "$(wc -l < "${GH_STATE}/keys")" == 1 ]] || fail "expected one uploaded key after a failed upload"
+[[ "$(calls '^gh auth login')" == 1 ]] || fail "login was repeated after a failed upload"
 
-# 5. An ssh config that already has a github.com entry is not touched.
-export INSTALLDIR="${root}/home3"
-mkdir -p "${INSTALLDIR}/.ssh"
-printf 'Host github.com\n    IdentityFile ~/.ssh/other\n' > "${INSTALLDIR}/.ssh/config"
+# 5. An existing key without its public half, or with an empty one, is kept.
+#    The public half is derived, and uploaded once.
+for pub in missing empty; do
+  new_world
+  ssh-keygen -q -t ed25519 -N "" -f "${INSTALLDIR}/.ssh/ed25519"
+  key_before="$(key_sum)"
+  pub_before="$(cut -d ' ' -f 1,2 "${INSTALLDIR}/.ssh/ed25519.pub")"
+  rm "${INSTALLDIR}/.ssh/ed25519.pub"
+  [[ "${pub}" == missing ]] || : > "${INSTALLDIR}/.ssh/ed25519.pub"
+  run || fail "the run with a ${pub} public key failed"
+  run || fail "the second run with a ${pub} public key failed"
+  [[ "$(key_sum)" == "${key_before}" ]] || fail "${pub} public key: the private key was replaced"
+  [[ "$(cat "${GH_STATE}/keys")" == "${pub_before}" ]] || fail "${pub} public key: wrong key uploaded"
+done
+
+# 6. An ssh config that the user wrote is kept, even without a newline at
+#    its end, and even if it names a similar host. One entry is appended.
+new_world
+printf 'Host myserver gist.github.com # not github.com\n    User me' > "${INSTALLDIR}/.ssh/config"
+chmod 664 "${INSTALLDIR}/.ssh/config"
+run || fail "the run with an existing ssh config failed"
+run || fail "the second run with an existing ssh config failed"
+[[ "$(sed -n 2p "${INSTALLDIR}/.ssh/config")" == "    User me" ]] || fail "the user's last line was changed"
+[[ "$(grep -c "^Host github.com$" "${INSTALLDIR}/.ssh/config")" == 1 ]] || fail "want exactly one github.com entry"
+[[ "$(stat -c %a "${INSTALLDIR}/.ssh/config")" == 600 ]] || fail "ssh config mode was not repaired"
+[[ "$(wc -l < "${GH_STATE}/keys")" == 1 ]] || fail "existing config: expected one uploaded key"
+
+# 7. An ssh config with its own github.com entry is not touched, and no key
+#    is generated or uploaded for it. Stage 2 is still cloned.
+new_world
+printf 'Host=github.com\n    IdentityFile ~/.ssh/other\n' > "${INSTALLDIR}/.ssh/config"
 config_before="$(sha256sum < "${INSTALLDIR}/.ssh/config")"
-run || { cat "${root}/out.log"; fail "the run with a github.com entry failed"; }
-[[ "$(sha256sum < "${INSTALLDIR}/.ssh/config")" == "${config_before}" ]] \
-  || fail "an existing github.com entry was changed"
+run || fail "the run with a github.com entry failed"
+[[ "$(sha256sum < "${INSTALLDIR}/.ssh/config")" == "${config_before}" ]] || fail "an existing github.com entry was changed"
+[[ ! -e "${INSTALLDIR}/.ssh/ed25519" ]] || fail "a key was generated next to the user's own"
+[[ "$(calls '^gh ssh-key add')" == 0 ]] || fail "a key was uploaded next to the user's own"
+[[ "$(calls '^git clone')" == 1 ]] || fail "stage 2 was not cloned with the user's own entry"
+
+# 8. An older login without the permission to manage keys is extended once.
+new_world
+touch "${GH_STATE}/logged-in"
+run || fail "the run with an older login failed"
+run || fail "the second run with an older login failed"
+[[ "$(calls '^gh auth login')" == 0 ]] || fail "logged in again over an existing login"
+[[ "$(calls '^gh auth refresh')" == 1 ]] || fail "want exactly one request for the key permission"
+[[ "$(wc -l < "${GH_STATE}/keys")" == 1 ]] || fail "older login: expected one uploaded key"
+
+# 9. The two switches: no key, and no contact with Github.
+new_world
+SSH_SKIP_KEYGEN=yes GH_SKIP_KEY_UPLOAD=yes run || fail "the run with both switches failed"
+[[ ! -e "${INSTALLDIR}/.ssh/ed25519" ]] || fail "SSH_SKIP_KEYGEN generated a key"
+[[ "$(calls '^gh ')" == 0 ]] || fail "GH_SKIP_KEY_UPLOAD called gh"
+[[ "$(calls '^git clone')" == 1 ]] || fail "stage 2 was not cloned with both switches"
 
 echo "OK"

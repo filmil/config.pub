@@ -20,6 +20,7 @@
 #] INSTALLDIR="..." # default: ${HOME}.
 #] SSH_PASSPHRASE="" # default: optional.
 #] CONFIG_TEST_PRINT="" # default: optional.
+#] SKIP_INSTALL="" # default: optional. "yes": do not run install.sh.
 #] ```
 #]
 #] ----
@@ -226,10 +227,18 @@ fi
 
 #] ## Stage 2
 #]
-#] Finally, install the rest of the software and stop, for now. A complete
+#] Finally, get the configuration repo, and run its installer. A complete
 #] checkout of the configuration repo is left as it is. A directory that is
 #] not a complete checkout, such as the rest of an interrupted clone, is
 #] never deleted here: we stop and say so.
+#]
+#] The installer is `install.sh` of the checkout. It checks each of its steps
+#] first, so it runs on every run of this script, and its status is the
+#] status of this script. It gets `INSTALLDIR` as its home directory, like
+#] every step above. `SKIP_INSTALL="yes"` leaves it out. An older checkout
+#] has no `install.sh`: there the rest is done by hand, as before. On a new
+#] machine the installer asks which profiles apply to it, so run this script
+#] at a terminal.
 (
     echo "INFO: Loading stage 2"
     mkdir -p "${CONFIGDIR}"
@@ -245,7 +254,14 @@ fi
         git clone git@github.com:filmil/config filmil@gmail.com
     fi
 
-    echo "INFO: Loaded stage 2 - proceed manually"
+    if [[ "${SKIP_INSTALL:-}" == "yes" ]]; then
+        echo "INFO: SKIP_INSTALL is set, not running install.sh"
+    elif [[ -x "filmil@gmail.com/install.sh" ]]; then
+        echo "INFO: Running ${CONFIGDIR}/filmil@gmail.com/install.sh"
+        HOME="${INSTALLDIR}" "./filmil@gmail.com/install.sh"
+    else
+        echo "INFO: no install.sh in ${CONFIGDIR}/filmil@gmail.com - proceed manually"
+    fi
 )
 
 #] A modeline at the end to help vim.

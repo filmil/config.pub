@@ -278,15 +278,23 @@ never deleted here: we stop and say so.
 
 The installer is `install.sh` of the checkout. It checks each of its steps
 first, so it runs on every run of this script, and its status is the
-status of this script. It gets `INSTALLDIR` as its home directory, like
-every step above. `SKIP_INSTALL="yes"` leaves it out. An older checkout
-has no `install.sh`: there the rest is done by hand, as before. On a new
-machine the installer asks which profiles apply to it, so run this script
-at a terminal.
+status of this script. It runs in the checkout, and gets `INSTALLDIR` as
+its home directory, like every step above. `SKIP_INSTALL="yes"` leaves it
+out. An older checkout has no `install.sh`: there the rest is done by
+hand, as before. An `install.sh` that is there, and cannot be run, stops
+this script.
+
+On a new machine the installer asks which profiles apply to it, and reads
+the answer from its input. So start this script as a file, with a
+terminal as its input, as `bootstrap.sh` does. Do not pipe it into a
+shell.
 
 ```sh
 (
     echo "INFO: Loading stage 2"
+    # The home directory of the installer, as a full path: the lines below
+    # change the directory.
+    INSTALL_HOME="$(cd "${INSTALLDIR}" && pwd)"
     mkdir -p "${CONFIGDIR}"
     cd "${CONFIGDIR}"
     sudo apt-get --assume-yes install apt make git puppet stow cmake ssh
@@ -302,9 +310,14 @@ at a terminal.
 
     if [[ "${SKIP_INSTALL:-}" == "yes" ]]; then
         echo "INFO: SKIP_INSTALL is set, not running install.sh"
-    elif [[ -x "filmil@gmail.com/install.sh" ]]; then
+    elif [[ -f "filmil@gmail.com/install.sh" && -x "filmil@gmail.com/install.sh" ]]; then
         echo "INFO: Running ${CONFIGDIR}/filmil@gmail.com/install.sh"
-        HOME="${INSTALLDIR}" "./filmil@gmail.com/install.sh"
+        cd "filmil@gmail.com"
+        HOME="${INSTALL_HOME}" ./install.sh
+    elif [[ -e "filmil@gmail.com/install.sh" || -L "filmil@gmail.com/install.sh" ]]; then
+        echo "ERROR: ${CONFIGDIR}/filmil@gmail.com/install.sh exists, but cannot be run."
+        echo "ERROR: Look at it, and run this script again."
+        exit 1
     else
         echo "INFO: no install.sh in ${CONFIGDIR}/filmil@gmail.com - proceed manually"
     fi

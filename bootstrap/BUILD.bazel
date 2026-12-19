@@ -35,6 +35,16 @@ sh_test(
     data = ["stage_1.sh"],
 )
 
+# Runs bootstrap.sh against a fake `sudo` and a fake `wget`, and checks what
+# it downloads and that it starts stage 1.
+sh_test(
+    name = "bootstrap_test",
+    size = "small",
+    srcs = ["bootstrap_test.sh"],
+    args = ["$(location bootstrap.sh)"],
+    data = ["bootstrap.sh"],
+)
+
 lit2md2(
     name = "readme",
     src = "bootstrap.sh",
@@ -46,6 +56,16 @@ sh_binary(
     srcs = [
         "hz.sh",
     ],
+)
+
+# Runs hz.sh as a user who is not root, against fakes of the commands that
+# change the machine, and checks that it stops before any of them.
+sh_test(
+    name = "hz_test",
+    size = "small",
+    srcs = ["hz_test.sh"],
+    args = ["$(location hz.sh)"],
+    data = ["hz.sh"],
 )
 
 lit2md2(

@@ -77,6 +77,7 @@ need() { [[ " $* " == *" ${want} "* ]] || { echo "fake gh: missing ${want} in: $
 case "$1 $2" in
   "auth status") [[ -f "${state}/logged-in" ]] ;;
   "auth login")
+    [[ "${GH_BROWSER:-}" == "echo" ]] || { echo "fake gh: GH_BROWSER is not echo" >&2; exit 1; }
     [[ "${BROWSER:-}" == "echo" ]] || { echo "fake gh: BROWSER is not echo" >&2; exit 1; }
     for want in "--hostname github.com" "--web" "--git-protocol ssh" "--skip-ssh-key" "--scopes admin:public_key"; do
       need "$@"
@@ -84,6 +85,7 @@ case "$1 $2" in
     [[ -z "${FAKE_GH_LOGIN_FAILS:-}" ]] || exit 1
     touch "${state}/logged-in" "${state}/key-scope" ;;
   "auth refresh")
+    [[ "${GH_BROWSER:-}" == "echo" ]] || { echo "fake gh: GH_BROWSER is not echo" >&2; exit 1; }
     [[ "${BROWSER:-}" == "echo" ]] || { echo "fake gh: BROWSER is not echo" >&2; exit 1; }
     want="--scopes admin:public_key"; need "$@"
     [[ -f "${state}/logged-in" ]] || exit 1
@@ -138,7 +140,7 @@ new_world() {
   [[ "${1:-}" == "no-gh" ]] || cp "${gh_template}" "${fakes}/gh"
 }
 
-run() { HOME="${caller_home}" PATH="${fakes}:${tools}" "${bash_bin}" "${stage_1}" > "${root}/out.log" 2>&1; }
+run() { GH_BROWSER=/bin/false BROWSER=/bin/false HOME="${caller_home}" PATH="${fakes}:${tools}" "${bash_bin}" "${stage_1}" > "${root}/out.log" 2>&1; }
 
 # Content and mode of everything a repeated run must not change.
 snapshot() {

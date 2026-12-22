@@ -187,14 +187,16 @@ fi
 #]
 #] Log in to Github, unless we are logged in already.
 #]
-#] `BROWSER=echo` makes `gh` print the login address instead of opening a
-#] browser, because the machine being set up often has none. Open the printed
-#] address on any other device, and type in the one-time code that `gh` shows.
+#] `GH_BROWSER=echo` and `BROWSER=echo` make `gh` print the login address
+#] instead of opening a browser, because the machine being set up often has
+#] none. Setting both guarantees `echo` wins even if `GH_BROWSER` is set in
+#] the environment. Open the printed address on any other device, and type
+#] in the one-time code that `gh` shows.
 if [[ "${GH_SKIP_KEY_UPLOAD:-}" != "yes" ]]; then
     if gh auth status --hostname github.com >/dev/null 2>&1; then
         echo "INFO: already logged in to Github"
     else
-        BROWSER=echo gh auth login \
+        GH_BROWSER=echo BROWSER=echo gh auth login \
             --hostname github.com \
             --web \
             --git-protocol ssh \
@@ -213,7 +215,7 @@ if [[ "${GH_SKIP_KEY_UPLOAD:-}" != "yes" && "${OWN_KEY}" == "yes" \
         exit 1
     fi
     if ! GH_KEYS="$(gh api user/keys --paginate --jq '.[].key')"; then
-        BROWSER=echo gh auth refresh \
+        GH_BROWSER=echo BROWSER=echo gh auth refresh \
             --hostname github.com \
             --scopes admin:public_key
         GH_KEYS="$(gh api user/keys --paginate --jq '.[].key')"
